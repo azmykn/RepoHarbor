@@ -450,6 +450,7 @@ fn main() {
                             rescan_queued: false,
                             rescan_rearm_pending: false,
                             activity_loading: false,
+                            last_scan_at: Some(std::time::Instant::now()),
                         }
                     });
                     // Close (✕) quits the app. Minimize (−) still hides the
@@ -474,6 +475,12 @@ fn main() {
                         // (#185) — see `RepoHarborApp::agents_startup`.
                         this.agents_startup(cx);
                         this.updater_startup(cx);
+                        // Rescan (cooldown-gated) when the window regains focus after
+                        // external edits, with zero background watch overhead.
+                        cx.observe_window_activation(window, |this, window, cx| {
+                            this.on_window_activated(window, cx);
+                        })
+                        .detach();
                     });
                     // Focus the app root so key bindings (Esc) dispatch to it.
                     let focus = view.read(cx).focus.clone();

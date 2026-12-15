@@ -271,6 +271,23 @@ pub fn store_repos(repos: &[Repo]) -> Result<(), String> {
     store_repos_on(&mut conn, repos).map_err(|e| e.to_string())
 }
 
+fn upsert_repo_on(conn: &Connection, repo: &Repo) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(repo)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO repos (id, data) VALUES (?1, ?2)",
+        rusqlite::params![repo.id, json],
+    )?;
+    Ok(())
+}
+
+/// Update or insert a single repo in the cached snapshot without rewriting
+/// unrelated rows.
+pub fn upsert_repo(repo: &Repo) -> Result<(), String> {
+    let conn = open()?;
+    upsert_repo_on(&conn, repo).map_err(|e| e.to_string())
+}
+
 /// Load the cached repo snapshot (for instant paint before a fresh scan).
 pub fn load_repos() -> Vec<Repo> {
     match open() {
@@ -1474,5 +1491,21 @@ mod tests {
         let fav_a = loaded.iter().find(|r| r.id == "/a").unwrap();
         assert!(fav_b.favorite);
         assert!(!fav_a.favorite);
+    }
+
+    #[test]
+    fn upsert_repo_updates_single_entry() {
+        let mut conn = mem();
+        store_repos_on(&mut conn, &[sample("/a"), sample("/b")]).unwrap();
+        let mut updated = sample("/a");
+        updated.git.dirty = 2;
+        upsert_repo_on(&conn, &updated).unwrap();
+
+        let loaded = load_repos_on(&conn);
+        assert_eq!(loaded.len(), 2);
+        let a = loaded.iter().find(|r| r.id == "/a").unwrap();
+        let b = loaded.iter().find(|r| r.id == "/b").unwrap();
+        assert_eq!(a.git.dirty, 2);
+        assert_eq!(b.git.dirty, 0);
     }
 }

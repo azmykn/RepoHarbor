@@ -18,6 +18,7 @@
 //! background executor so it never blocks the UI.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,9 @@ const AUTO_RESCAN_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// A desktop signal to apply on the GPUI foreground.
 enum Signal {
-    /// Repos changed on disk — coalesced, cooldown-throttled rescan.
-    ReposChanged,
+    /// Repos changed on disk — coalesced, cooldown-throttled rescan of the
+    /// affected paths (targeted when `<= 3` repos, full fleet otherwise).
+    ReposChanged(Vec<PathBuf>),
     /// Explicit tray "Rescan" click — runs immediately via `rescan_user`.
     ManualRescan,
     /// Desktop theme/accent changed — recompute the theme.
@@ -72,8 +74,8 @@ pub fn spawn(
     // Filesystem watch → rescan. Debounced inside the platform watcher.
     let watcher = {
         let tx = tx.clone();
-        repoharbor_platform::watcher::spawn(move || {
-            let _ = tx.try_send(Signal::ReposChanged);
+        repoharbor_platform::watcher::spawn(move |paths| {
+            let _ = tx.try_send(Signal::ReposChanged(paths));
         })
     };
 
@@ -152,13 +154,14 @@ pub fn spawn(
                         break;
                     }
                 }
-                Signal::ReposChanged => {
+                Signal::ReposChanged(mut changed_paths) => {
                     // Drain all queued signals immediately so a burst of watcher
                     // events collapses into a single rescan without dropping
                     // unrelated signals (Appearance / Attention / Quit).
                     while let Ok(next) = rx.try_recv() {
-                        if !matches!(next, Signal::ReposChanged) {
-                            pending.push_back(next);
+                        match next {
+                            Signal::ReposChanged(more) => changed_paths.extend(more),
+                            other => pending.push_back(other),
                         }
                     }
 
@@ -170,8 +173,9 @@ pub fn spawn(
                                 .timer(AUTO_RESCAN_COOLDOWN - elapsed)
                                 .await;
                             while let Ok(next) = rx.try_recv() {
-                                if !matches!(next, Signal::ReposChanged) {
-                                    pending.push_back(next);
+                                match next {
+                                    Signal::ReposChanged(more) => changed_paths.extend(more),
+                                    other => pending.push_back(other),
                                 }
                             }
                         }
@@ -180,44 +184,71 @@ pub fn spawn(
                     // Skip automatic watcher rescans while a Fleet run or an
                     // explicit rescan is already in flight — Fleet triggers one
                     // authoritative rescan when it finishes.
-                    let should_scan = this.update(cx, |app, cx| {
+                    let targets_or_full = this.update(cx, |app, cx| {
                         if app.fleet_run.is_some() || app.rescan_in_flight {
-                            return false;
+                            return None;
                         }
                         app.rescan_in_flight = true;
+                        let targets = resolve_targeted_repos(&app.repos, &changed_paths);
+                        let label = match &targets {
+                            Some(t) if t.len() == 1 => {
+                                format!("Scan started ({})", t[0].display_name)
+                            }
+                            Some(t) => format!("Scan started ({} repos)", t.len()),
+                            None => "Scan started".to_string(),
+                        };
                         app.activity_log.push(
                             data::now_unix(),
                             crate::activity_log::LogLevel::Info,
-                            "Scan started",
+                            label,
                         );
                         cx.notify();
-                        true
+                        Some(targets)
                     });
-                    let Ok(run_now) = should_scan else {
-                        break;
-                    };
-                    if !run_now {
+                    let Ok(Some(targets)) = targets_or_full else {
+                        if targets_or_full.is_err() {
+                            break;
+                        }
                         continue;
+                    };
+
+                    enum ScanOutcome {
+                        Targeted(Vec<repoharbor_core::model::Repo>),
+                        Full(data::Snapshot),
                     }
 
-                    let snap = cx
+                    let outcome = cx
                         .background_executor()
-                        .spawn(async { data::rescan() })
+                        .spawn(async move {
+                            if let Some(t) = targets
+                                && let Some(updated) = data::rescan_repos(&t)
+                            {
+                                return ScanOutcome::Targeted(updated);
+                            }
+                            ScanOutcome::Full(data::rescan())
+                        })
                         .await;
-                    last_auto_scan = Some(Instant::now());
+                    let now = Instant::now();
+                    last_auto_scan = Some(now);
 
                     // Collapse any duplicate watcher signals emitted during the scan.
                     while let Ok(next) = rx.try_recv() {
-                        if !matches!(next, Signal::ReposChanged) {
+                        if !matches!(next, Signal::ReposChanged(_)) {
                             pending.push_back(next);
                         }
                     }
 
                     let applied = this.update(cx, |app, cx| {
                         app.rescan_in_flight = false;
-                        app.apply_snapshot(snap);
-                        // Drop fleet-selected ids for repos that vanished.
-                        app.prune_selection();
+                        app.last_scan_at = Some(now);
+                        match outcome {
+                            ScanOutcome::Targeted(updated) => app.apply_updated_repos(updated),
+                            ScanOutcome::Full(snap) => {
+                                app.apply_snapshot(snap);
+                                // Drop fleet-selected ids for repos that vanished.
+                                app.prune_selection();
+                            }
+                        }
                         // Nested WT edits/deletes just triggered this rescan —
                         // keep the open Changes tab in sync with the new status.
                         app.refresh_open_changes(cx);
@@ -301,4 +332,77 @@ pub fn spawn(
     .detach();
 
     (tray_for_app, watcher)
+}
+
+const MAX_TARGETED_REPOS: usize = 3;
+
+/// Map changed filesystem paths to known repos via longest-prefix match.
+/// Returns `None` if any path falls outside known repos (e.g. a new repo in a
+/// root) or if more than `MAX_TARGETED_REPOS` distinct repos are affected.
+fn resolve_targeted_repos(
+    repos: &[repoharbor_core::model::Repo],
+    changed_paths: &[PathBuf],
+) -> Option<Vec<repoharbor_core::model::Repo>> {
+    if changed_paths.is_empty() {
+        return None;
+    }
+    let mut matched: Vec<repoharbor_core::model::Repo> = Vec::new();
+    for path in changed_paths {
+        let best = repos
+            .iter()
+            .filter(|r| path.starts_with(std::path::Path::new(&r.id)))
+            .max_by_key(|r| r.id.len())?;
+        if !matched.iter().any(|m| m.id == best.id) {
+            matched.push(best.clone());
+            if matched.len() > MAX_TARGETED_REPOS {
+                return None;
+            }
+        }
+    }
+    Some(matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use repoharbor_core::model::{Activity, GitStatus, Repo};
+
+    fn dummy_repo(id: &str) -> Repo {
+        Repo {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            slug: None,
+            path: id.to_string(),
+            description: None,
+            language: None,
+            git: GitStatus::default(),
+            last_commit_unix: 0,
+            activity: Activity::Active,
+            root: "/ws".to_string(),
+            host: None,
+            remote_host: None,
+            stars: 0,
+            topics: Vec::new(),
+            open_issues: 0,
+            latest_release: None,
+            private: false,
+            favorite: false,
+            ai_summary: None,
+            parent_id: None,
+            submodule_path: None,
+        }
+    }
+
+    #[test]
+    fn resolve_targeted_repos_picks_longest_prefix_and_falls_back_on_unknown() {
+        let repos = vec![dummy_repo("/ws/app"), dummy_repo("/ws/app/mods/sub")];
+        let picked =
+            resolve_targeted_repos(&repos, &[PathBuf::from("/ws/app/mods/sub/src/lib.rs")])
+                .expect("should match submodule");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "/ws/app/mods/sub");
+
+        // Path in root outside any known repo -> None (full rescan).
+        assert!(resolve_targeted_repos(&repos, &[PathBuf::from("/ws/new-repo")]).is_none());
+    }
 }

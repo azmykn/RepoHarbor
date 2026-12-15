@@ -259,6 +259,52 @@ pub(crate) fn unwrap_soft_breaks(src: &str) -> String {
     out
 }
 
+pub fn row_from_repo(r: model::Repo, child_count: u32, now: i64) -> Row {
+    Row {
+        id: r.id.into(),
+        url: match (r.remote_host.as_deref(), r.slug.as_deref()) {
+            (Some(host), Some(slug)) => format!("https://{host}/{slug}"),
+            _ => String::new(),
+        }
+        .into(),
+        name: oneline(r.display_name).into(),
+        slug: r.slug.unwrap_or_else(|| "no remote".into()).into(),
+        root: r.root.into(),
+        // Display subtitle only — absolute launch key stays on `id`.
+        path: repoharbor_core::privacy::redact_user_paths(&r.path).into(),
+        description: oneline(
+            r.description
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| "No README description.".into()),
+        )
+        .into(),
+        language: r.language.unwrap_or_default().into(),
+        branch: r.git.branch.into(),
+        age: rel_age(r.last_commit_unix, now).into(),
+        release: oneline(r.latest_release.unwrap_or_default()).into(),
+        ai_summary: oneline(r.ai_summary.unwrap_or_default()).into(),
+        ahead: r.git.ahead,
+        behind: r.git.behind,
+        dirty: r.git.dirty,
+        staged: r.git.staged,
+        unstaged: r.git.unstaged,
+        stars: fmt_stars(r.stars).into(),
+        host: match r.host {
+            Some(model::Host::Github) => "github",
+            Some(model::Host::Gitlab) => "gitlab",
+            None => "",
+        }
+        .into(),
+        private: r.private,
+        favorite: r.favorite,
+        activity: r.activity,
+        last_commit_unix: r.last_commit_unix,
+        parent_id: r.parent_id.map(SharedString::from),
+        submodule_path: r.submodule_path.map(SharedString::from),
+        child_count,
+    }
+}
+
 pub fn to_rows(repos: Vec<model::Repo>, now: i64) -> Vec<Row> {
     let mut child_counts: HashMap<String, u32> = HashMap::new();
     for r in &repos {
@@ -270,49 +316,7 @@ pub fn to_rows(repos: Vec<model::Repo>, now: i64) -> Vec<Row> {
         .into_iter()
         .map(|r| {
             let child_count = child_counts.get(&r.id).copied().unwrap_or(0);
-            Row {
-                id: r.id.into(),
-                url: match (r.remote_host.as_deref(), r.slug.as_deref()) {
-                    (Some(host), Some(slug)) => format!("https://{host}/{slug}"),
-                    _ => String::new(),
-                }
-                .into(),
-                name: oneline(r.display_name).into(),
-                slug: r.slug.unwrap_or_else(|| "no remote".into()).into(),
-                root: r.root.into(),
-                // Display subtitle only — absolute launch key stays on `id`.
-                path: repoharbor_core::privacy::redact_user_paths(&r.path).into(),
-                description: oneline(
-                    r.description
-                        .filter(|d| !d.trim().is_empty())
-                        .unwrap_or_else(|| "No README description.".into()),
-                )
-                .into(),
-                language: r.language.unwrap_or_default().into(),
-                branch: r.git.branch.into(),
-                age: rel_age(r.last_commit_unix, now).into(),
-                release: oneline(r.latest_release.unwrap_or_default()).into(),
-                ai_summary: oneline(r.ai_summary.unwrap_or_default()).into(),
-                ahead: r.git.ahead,
-                behind: r.git.behind,
-                dirty: r.git.dirty,
-                staged: r.git.staged,
-                unstaged: r.git.unstaged,
-                stars: fmt_stars(r.stars).into(),
-                host: match r.host {
-                    Some(model::Host::Github) => "github",
-                    Some(model::Host::Gitlab) => "gitlab",
-                    None => "",
-                }
-                .into(),
-                private: r.private,
-                favorite: r.favorite,
-                activity: r.activity,
-                last_commit_unix: r.last_commit_unix,
-                parent_id: r.parent_id.map(SharedString::from),
-                submodule_path: r.submodule_path.map(SharedString::from),
-                child_count,
-            }
+            row_from_repo(r, child_count, now)
         })
         .collect()
 }
@@ -381,6 +385,32 @@ pub fn rescan() -> Snapshot {
     cache::apply_summaries(&mut repos);
     let _ = cache::store_repos(&repos);
     snapshot(repos, now)
+}
+
+/// Re-scan only the specified repositories on disk (call off the UI thread).
+/// Returns `None` if any target repo no longer exists on disk so the caller can
+/// fall back to a full workspace scan.
+pub fn rescan_repos(targets: &[model::Repo]) -> Option<Vec<model::Repo>> {
+    let now = now_unix();
+    let favorites = cache::favorites();
+    let mut updated = Vec::with_capacity(targets.len());
+    for target in targets {
+        let repo = scan::scan_one(
+            std::path::Path::new(&target.id),
+            &target.root,
+            target.parent_id.as_deref(),
+            target.submodule_path.as_deref(),
+            favorites.contains(&target.id),
+            now,
+        )?;
+        updated.push(repo);
+    }
+    cache::apply_host_info(&mut updated);
+    cache::apply_summaries(&mut updated);
+    for repo in &updated {
+        let _ = cache::upsert_repo(repo);
+    }
+    Some(updated)
 }
 
 #[cfg(test)]

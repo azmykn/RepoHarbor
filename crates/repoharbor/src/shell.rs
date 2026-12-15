@@ -552,6 +552,9 @@ pub struct RepoHarborApp {
     pub rescan_rearm_pending: bool,
     /// True while a background `activity::compute` pass is running.
     pub activity_loading: bool,
+    /// Timestamp of the last completed workspace or targeted scan (used to
+    /// cooldown-gate window-activation rescans).
+    pub last_scan_at: Option<std::time::Instant>,
 }
 
 /// Live application update-check & installation progress.
@@ -980,6 +983,41 @@ impl RepoHarborApp {
         self.recompute_attention();
     }
 
+    /// Patch a subset of repos in-place after a targeted single-repo rescan
+    /// and recompute the attention model.
+    pub fn apply_updated_repos(&mut self, updated: Vec<repoharbor_core::model::Repo>) {
+        let now = crate::data::now_unix();
+        for repo in updated {
+            let child_count = self
+                .repos
+                .iter()
+                .filter(|r| r.parent_id.as_deref() == Some(repo.id.as_str()))
+                .count() as u32;
+            if let Some(slot) = self.repos.iter_mut().find(|r| r.id == repo.id) {
+                *slot = repo.clone();
+            }
+            if let Some(row_slot) = self.rows.iter_mut().find(|r| r.id.as_ref() == repo.id) {
+                *row_slot = crate::data::row_from_repo(repo, child_count, now);
+            }
+        }
+        self.recompute_attention();
+    }
+
+    /// Trigger a cooldown-gated rescan when the user returns to the window
+    /// after editing code externally, with zero background polling cost.
+    pub fn on_window_activated(&mut self, window: &Window, cx: &mut Context<Self>) {
+        const FOCUS_RESCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(8);
+        if !window.is_window_active() || self.rescan_in_flight || self.fleet_run.is_some() {
+            return;
+        }
+        if let Some(last) = self.last_scan_at
+            && last.elapsed() < FOCUS_RESCAN_COOLDOWN
+        {
+            return;
+        }
+        self.rescan(cx);
+    }
+
     /// Structured facts for a local checkout — used when a toast/log line is
     /// about that repo so the notice panel can show branch / commit / git state.
     pub fn log_context_for_id(&self, id: &str) -> crate::activity_log::LogContext {
@@ -1298,6 +1336,8 @@ impl RepoHarborApp {
             repo: repo.clone(),
             tab: DrawerTab::Work,
         });
+        self.watcher
+            .set_focused_repo(Some(std::path::PathBuf::from(repo.as_ref())));
         self.drawer = crate::drawer::DrawerData::loading(repo.clone());
         // The Overview's CI line: the repo's cached default-branch CI state
         // (kept fresh by the central pass — see `refresh_ci`). Sync map
@@ -1335,6 +1375,7 @@ impl RepoHarborApp {
     /// Dismiss whatever overlay is open.
     pub fn close_overlay(&mut self) {
         self.overlay = None;
+        self.watcher.set_focused_repo(None);
     }
 
     /// Open the command palette and focus its query field.
@@ -4925,6 +4966,7 @@ impl RepoHarborApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.rescan_in_flight = false;
+                this.last_scan_at = Some(std::time::Instant::now());
                 let n = snap.rows.len();
                 this.apply_snapshot(snap);
                 // Drop selected ids for repos that vanished in the rescan.

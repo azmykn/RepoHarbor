@@ -39,6 +39,11 @@ const NESTED_WATCH_DEPTH: usize = 2;
 /// root + `.git`). Keeps inotify usage bounded on giant checkouts (Odoo core).
 const NESTED_WATCH_CAP: usize = 32;
 
+/// Deeper, temporary watch limits applied only to the single repo currently
+/// focused in the UI (e.g. open Drawer). Dropped as soon as focus clears.
+const FOCUSED_WATCH_DEPTH: usize = 5;
+const FOCUSED_WATCH_CAP: usize = 128;
+
 /// Debounce window for coalescing bursts of filesystem writes before signalling.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(1_500);
 
@@ -77,10 +82,13 @@ const BUILTIN_WATCH_IGNORE: &[&str] = &[
 ];
 
 /// What the watcher thread reacts to: a debounced fs change batch from the
-/// debouncer, or a re-arm request from the app.
+/// debouncer, a focused-repo debounced batch, a re-arm request, or a focused
+/// repo change.
 enum Msg {
     Fs(DebounceEventResult),
+    FocusFs(DebounceEventResult),
     Rearm,
+    FocusRepo(Option<PathBuf>),
 }
 
 /// Handle to the running watcher thread. Cheap to clone.
@@ -95,6 +103,12 @@ impl WatcherHandle {
     /// at runtime. No-op if the thread is gone.
     pub fn rearm(&self) {
         let _ = self.tx.send(Msg::Rearm);
+    }
+
+    /// Temporarily expand nested watches for the single focused repo (e.g.
+    /// open Drawer) without increasing watches on the rest of the fleet.
+    pub fn set_focused_repo(&self, repo: Option<PathBuf>) {
+        let _ = self.tx.send(Msg::FocusRepo(repo));
     }
 }
 
@@ -154,38 +168,57 @@ fn is_noisy_filename(name: &str) -> bool {
         || matches!(lower.as_str(), "workspace.xml" | "tasks.xml")
 }
 
-/// Decide whether a debounced event batch contains at least one meaningful
-/// repository change worth rescanning. Pure helper — unit-tested below.
-fn should_trigger_rescan(events: &[DebouncedEvent], ignore: &[String]) -> bool {
-    events.iter().any(|ev| {
-        let components: Vec<&str> = ev
-            .path
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect();
-        if let Some(git_pos) = components.iter().position(|&c| c == ".git") {
-            return is_meaningful_dotgit_event(&components[git_pos + 1..]);
+fn is_meaningful_event(ev: &DebouncedEvent, ignore: &[String]) -> bool {
+    let components: Vec<&str> = ev
+        .path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if let Some(git_pos) = components.iter().position(|&c| c == ".git") {
+        return is_meaningful_dotgit_event(&components[git_pos + 1..]);
+    }
+    if let Some((file_name, parent_dirs)) = components.split_last() {
+        if parent_dirs.iter().any(|dir| ignored_dir(dir, ignore)) {
+            return false;
         }
-        if let Some((file_name, parent_dirs)) = components.split_last() {
-            if parent_dirs.iter().any(|dir| ignored_dir(dir, ignore)) {
-                return false;
-            }
-            if is_noisy_filename(file_name) || ignored_dir(file_name, ignore) {
-                return false;
-            }
+        if is_noisy_filename(file_name) || ignored_dir(file_name, ignore) {
+            return false;
         }
-        true
-    })
+    }
+    true
 }
 
-/// Shallow directory list under `repo` for nested watches. Skips configured
-/// ignore names and caps the count so large trees stay cheap.
-fn nested_watch_dirs(repo: &Path, ignore: &[String]) -> Vec<PathBuf> {
+/// Extract deduplicated meaningful paths from a debounced event batch.
+fn meaningful_changed_paths(events: &[DebouncedEvent], ignore: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for ev in events {
+        if is_meaningful_event(ev, ignore) && !out.contains(&ev.path) {
+            out.push(ev.path.clone());
+        }
+    }
+    out
+}
+
+/// Decide whether a debounced event batch contains at least one meaningful
+/// repository change worth rescanning. Pure helper — unit-tested below.
+#[cfg(test)]
+fn should_trigger_rescan(events: &[DebouncedEvent], ignore: &[String]) -> bool {
+    events.iter().any(|ev| is_meaningful_event(ev, ignore))
+}
+
+/// Bounded BFS directory list under `repo` for nested watches. Skips
+/// configured ignore names and caps the count so large trees stay cheap.
+fn nested_watch_dirs_bounded(
+    repo: &Path,
+    ignore: &[String],
+    max_depth: usize,
+    max_cap: usize,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut q: VecDeque<(PathBuf, usize)> = VecDeque::new();
     q.push_back((repo.to_path_buf(), 0));
     while let Some((dir, depth)) = q.pop_front() {
-        if depth >= NESTED_WATCH_DEPTH || out.len() >= NESTED_WATCH_CAP {
+        if depth >= max_depth || out.len() >= max_cap {
             break;
         }
         let entries = match std::fs::read_dir(&dir) {
@@ -193,7 +226,7 @@ fn nested_watch_dirs(repo: &Path, ignore: &[String]) -> Vec<PathBuf> {
             Err(_) => continue,
         };
         for entry in entries.flatten() {
-            if out.len() >= NESTED_WATCH_CAP {
+            if out.len() >= max_cap {
                 break;
             }
             let Ok(ft) = entry.file_type() else {
@@ -211,12 +244,22 @@ fn nested_watch_dirs(repo: &Path, ignore: &[String]) -> Vec<PathBuf> {
             }
             let child = entry.path();
             out.push(child.clone());
-            if depth + 1 < NESTED_WATCH_DEPTH {
+            if depth + 1 < max_depth {
                 q.push_back((child, depth + 1));
             }
         }
     }
     out
+}
+
+/// Shallow directory list under `repo` for fleet-wide nested watches.
+fn nested_watch_dirs(repo: &Path, ignore: &[String]) -> Vec<PathBuf> {
+    nested_watch_dirs_bounded(repo, ignore, NESTED_WATCH_DEPTH, NESTED_WATCH_CAP)
+}
+
+/// Deeper directory list for the single focused repo (e.g. open Drawer).
+fn focused_watch_dirs(repo: &Path, ignore: &[String]) -> Vec<PathBuf> {
+    nested_watch_dirs_bounded(repo, ignore, FOCUSED_WATCH_DEPTH, FOCUSED_WATCH_CAP)
 }
 
 /// The paths the watcher registers for a config: each configured root, each
@@ -245,12 +288,12 @@ fn watch_targets(debouncer: &mut Debouncer<RecommendedWatcher>) -> Vec<String> {
     cfg.ignore
 }
 
-/// Spawn the watcher thread. `on_change` fires on each debounced change batch
-/// that passes path filtering (the app rescans). The returned handle re-arms
-/// the watch set on demand; the thread stays alive even with zero established
-/// watches so a later re-arm (e.g. the first root added in Settings) can bring
-/// the watch up.
-pub fn spawn(on_change: impl Fn() + Send + 'static) -> WatcherHandle {
+/// Spawn the watcher thread. `on_change` fires with the deduplicated changed
+/// paths on each debounced batch that passes path filtering. The returned
+/// handle re-arms the watch set on demand and manages the temporary focused
+/// repo watch; the thread stays alive even with zero established watches so a
+/// later re-arm can bring the watch up.
+pub fn spawn(on_change: impl Fn(Vec<PathBuf>) + Send + 'static) -> WatcherHandle {
     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
     let handle = WatcherHandle { tx: tx.clone() };
     std::thread::spawn(move || {
@@ -262,10 +305,31 @@ pub fn spawn(on_change: impl Fn() + Send + 'static) -> WatcherHandle {
                 let _ = tx.send(Msg::Fs(res));
             })
         };
+        let make_focus_debouncer = || {
+            let tx = tx.clone();
+            new_debouncer(WATCH_DEBOUNCE, move |res: DebounceEventResult| {
+                let _ = tx.send(Msg::FocusFs(res));
+            })
+        };
         let Ok(mut debouncer) = make_debouncer() else {
             return;
         };
         let mut ignore = watch_targets(&mut debouncer);
+        let mut _focus_debouncer: Option<Debouncer<RecommendedWatcher>> = None;
+        let mut focused_repo: Option<PathBuf> = None;
+
+        let arm_focus = |repo: &Path, ignore: &[String]| -> Option<Debouncer<RecommendedWatcher>> {
+            let mut d = make_focus_debouncer().ok()?;
+            let _ = watch_one(&mut d, repo);
+            let dotgit = repo.join(".git");
+            if dotgit.is_dir() {
+                let _ = watch_one(&mut d, &dotgit);
+            }
+            for path in focused_watch_dirs(repo, ignore) {
+                let _ = watch_one(&mut d, &path);
+            }
+            Some(d)
+        };
 
         // Keep `debouncer` alive for the life of the thread; fire only on real,
         // non-noisy change batches (`Msg::Fs` also carries notify errors, which
@@ -274,17 +338,30 @@ pub fn spawn(on_change: impl Fn() + Send + 'static) -> WatcherHandle {
         // fresh set from the current config. Exits on disconnect.
         while let Ok(msg) = rx.recv() {
             match msg {
-                Msg::Fs(Ok(events)) => {
-                    if should_trigger_rescan(&events, &ignore) {
-                        on_change();
+                Msg::Fs(Ok(events)) | Msg::FocusFs(Ok(events)) => {
+                    let paths = meaningful_changed_paths(&events, &ignore);
+                    if !paths.is_empty() {
+                        on_change(paths);
                     }
                 }
-                Msg::Fs(Err(_)) => {}
+                Msg::Fs(Err(_)) | Msg::FocusFs(Err(_)) => {}
                 Msg::Rearm => {
                     if let Ok(fresh) = make_debouncer() {
                         debouncer = fresh;
                         ignore = watch_targets(&mut debouncer);
                     }
+                    if let Some(repo) = focused_repo.as_deref() {
+                        _focus_debouncer = arm_focus(repo, &ignore);
+                    }
+                }
+                Msg::FocusRepo(repo) => {
+                    if focused_repo == repo {
+                        continue;
+                    }
+                    focused_repo = repo;
+                    // Dropping the previous focus_debouncer immediately frees
+                    // all temporary deep watches.
+                    _focus_debouncer = focused_repo.as_deref().and_then(|r| arm_focus(r, &ignore));
                 }
             }
         }
@@ -412,5 +489,43 @@ mod tests {
             &[]
         ));
         assert!(should_trigger_rescan(&[ev("/repo/src/main.rs")], &[]));
+    }
+
+    #[test]
+    fn focused_watch_dirs_covers_deeper_paths_and_respects_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+
+        let dirs = focused_watch_dirs(root.path(), &["node_modules".into()]);
+        assert!(dirs.contains(&root.path().join("a/b/c/d/e")));
+        assert!(!dirs.iter().any(|p| p.ends_with("node_modules")));
+        assert!(dirs.len() <= FOCUSED_WATCH_CAP);
+    }
+
+    #[test]
+    fn meaningful_changed_paths_deduplicates_and_filters() {
+        use notify_debouncer_mini::DebouncedEventKind;
+        let ev = |p: &str| DebouncedEvent {
+            path: PathBuf::from(p),
+            kind: DebouncedEventKind::Any,
+        };
+        let paths = meaningful_changed_paths(
+            &[
+                ev("/repo/src/main.rs"),
+                ev("/repo/src/main.rs"),
+                ev("/repo/.git/FETCH_HEAD"),
+                ev("/repo/.git/index"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/repo/src/main.rs"),
+                PathBuf::from("/repo/.git/index"),
+            ]
+        );
     }
 }

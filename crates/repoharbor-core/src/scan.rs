@@ -73,6 +73,27 @@ pub fn scan(
     out
 }
 
+/// Inspect a single repository on disk without walking workspace roots.
+pub fn scan_one(
+    path: &Path,
+    root: &str,
+    parent_id: Option<&str>,
+    submodule_path: Option<&str>,
+    favorite: bool,
+    now: i64,
+) -> Option<Repo> {
+    let repo = build_repo(
+        path,
+        root,
+        favorite,
+        now,
+        parent_id.map(str::to_string),
+        submodule_path.map(str::to_string),
+    )?;
+    crate::git_ops::trim_process_heap();
+    Some(repo)
+}
+
 /// Hard cap on concurrent scan workers so scanning hundreds of large git repos
 /// stays responsive without saturating every core or fragmenting allocator arenas.
 const MAX_SCAN_WORKERS: usize = 4;
@@ -1098,5 +1119,27 @@ mod tests {
             .expect("submodule missing");
         assert_eq!(sub.parent_id.as_deref(), Some(parent_id.as_str()));
         assert_eq!(sub.submodule_path.as_deref(), Some("mods/tools"));
+    }
+
+    #[test]
+    fn scan_one_reads_single_repo_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("alpha");
+        fs::create_dir_all(&repo_dir).unwrap();
+        git2::Repository::init(&repo_dir).unwrap();
+        fs::write(repo_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let repo = scan_one(
+            &repo_dir,
+            &dir.path().to_string_lossy(),
+            None,
+            None,
+            true,
+            1_000,
+        )
+        .expect("scan_one should inspect valid repo");
+        assert!(repo.favorite);
+        assert!(repo.git.dirty > 0);
+        assert_eq!(repo.id, repo_dir.to_string_lossy());
     }
 }
