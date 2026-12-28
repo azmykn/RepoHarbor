@@ -3300,6 +3300,225 @@ impl RepoHarborApp {
         .detach();
     }
 
+    /// Drawer: init missing submodules and fast-forward-pull every submodule
+    /// declared in `.gitmodules` for the currently open repo.
+    pub fn drawer_update_submodules(&mut self, cx: &mut Context<Self>) {
+        if self.drawer.submodules_busy || self.drawer.submodule_updating.is_some() {
+            return;
+        }
+        let repo = self.drawer.repo.clone();
+        let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+        self.drawer.submodules_busy = true;
+        self.log_action_cmd("git submodule update", Some(&name), true, cx);
+        let key = format!("submodules:{repo}");
+        self.upsert_toast(
+            key.clone(),
+            ToastKind::Progress,
+            format!("Updating submodules for {name}…"),
+            None,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let id = repo.to_string();
+            let result = cx
+                .background_executor()
+                .spawn(async move { repoharbor_core::git_ops::submodule_update(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.drawer.repo == repo {
+                    this.drawer.submodules_busy = false;
+                }
+                match result {
+                    Ok(msg) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Success,
+                            "Submodules updated",
+                            Some(msg.into()),
+                            cx,
+                        );
+                        if this.drawer.repo == repo {
+                            crate::drawer::load_overview(repo.clone(), cx);
+                            crate::drawer::load_changes(repo.clone(), cx);
+                            crate::drawer::load_work_meta(repo.clone(), cx);
+                        }
+                        this.rescan(cx);
+                    }
+                    Err(e) if e == "no submodules" => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Info,
+                            "No submodules",
+                            Some("This repository has no entries in .gitmodules".into()),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Error,
+                            "Submodule update failed",
+                            Some(e.into()),
+                            cx,
+                        );
+                        if this.drawer.repo == repo {
+                            crate::drawer::load_overview(repo.clone(), cx);
+                        }
+                        this.rescan(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Drawer About tab: init + fast-forward-pull one specific submodule by
+    /// its `.gitmodules` relative path.
+    pub fn drawer_update_submodule(&mut self, rel_path: SharedString, cx: &mut Context<Self>) {
+        if self.drawer.submodules_busy || self.drawer.submodule_updating.is_some() {
+            return;
+        }
+        let repo = self.drawer.repo.clone();
+        let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+        self.drawer.submodule_updating = Some(rel_path.clone());
+        self.log_action_cmd(
+            &format!("git submodule update {rel_path}"),
+            Some(&name),
+            true,
+            cx,
+        );
+        let key = format!("submodule:{repo}:{rel_path}");
+        self.upsert_toast(
+            key.clone(),
+            ToastKind::Progress,
+            format!("Updating {rel_path}…"),
+            None,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let (id, rel) = (repo.to_string(), rel_path.to_string());
+            let result = cx
+                .background_executor()
+                .spawn(async move { repoharbor_core::git_ops::submodule_update_one(&id, &rel) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.drawer.repo == repo {
+                    this.drawer.submodule_updating = None;
+                }
+                match result {
+                    Ok(msg) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Success,
+                            "Submodule updated",
+                            Some(msg.into()),
+                            cx,
+                        );
+                        if this.drawer.repo == repo {
+                            crate::drawer::load_overview(repo.clone(), cx);
+                            crate::drawer::load_changes(repo.clone(), cx);
+                            crate::drawer::load_work_meta(repo.clone(), cx);
+                        }
+                        this.rescan(cx);
+                    }
+                    Err(e) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Error,
+                            "Submodule update failed",
+                            Some(e.into()),
+                            cx,
+                        );
+                        if this.drawer.repo == repo {
+                            crate::drawer::load_overview(repo.clone(), cx);
+                        }
+                        this.rescan(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Drawer action bar when inspecting a submodule checkout itself: update
+    /// this submodule via its parent repo's `.gitmodules` entry.
+    pub fn drawer_update_this_submodule(&mut self, cx: &mut Context<Self>) {
+        if self.drawer.submodules_busy || self.drawer.submodule_updating.is_some() {
+            return;
+        }
+        let repo = self.drawer.repo.clone();
+        let Some((parent, rel_path, name)) =
+            self.rows.iter().find(|r| r.id == repo).and_then(|r| {
+                Some((
+                    r.parent_id.clone()?,
+                    r.submodule_path.clone()?,
+                    r.name.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        self.drawer.submodules_busy = true;
+        self.log_action_cmd(
+            &format!("git submodule update {rel_path}"),
+            Some(&name),
+            true,
+            cx,
+        );
+        let key = format!("submodule-self:{repo}");
+        self.upsert_toast(
+            key.clone(),
+            ToastKind::Progress,
+            format!("Updating {name}…"),
+            None,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let (parent_id, rel) = (parent.to_string(), rel_path.to_string());
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { repoharbor_core::git_ops::submodule_update_one(&parent_id, &rel) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.drawer.repo == repo {
+                    this.drawer.submodules_busy = false;
+                }
+                match result {
+                    Ok(msg) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Success,
+                            "Submodule updated",
+                            Some(msg.into()),
+                            cx,
+                        );
+                        if this.drawer.repo == repo {
+                            crate::drawer::load_overview(repo.clone(), cx);
+                            crate::drawer::load_changes(repo.clone(), cx);
+                            crate::drawer::load_work_meta(repo.clone(), cx);
+                        }
+                        this.rescan(cx);
+                    }
+                    Err(e) => {
+                        this.upsert_toast(
+                            key,
+                            ToastKind::Error,
+                            "Submodule update failed",
+                            Some(e.into()),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Drawer Changes tab: open a GitHub PR for the current branch — push
     /// first (ensuring the branch exists upstream), draft a title/body from
     /// the commit range (AI when `aiReady`, else the latest subject + commit

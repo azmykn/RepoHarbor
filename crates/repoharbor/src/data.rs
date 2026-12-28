@@ -41,7 +41,6 @@ pub struct Row {
     /// Parent repo id when this row is a checked-out git submodule.
     pub parent_id: Option<SharedString>,
     /// Relative submodule path from `.gitmodules`, if any.
-    #[allow(dead_code)]
     pub submodule_path: Option<SharedString>,
     /// Number of discovered submodule children (parents only).
     pub child_count: u32,

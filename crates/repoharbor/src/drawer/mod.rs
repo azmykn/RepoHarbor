@@ -56,6 +56,12 @@ pub struct WorktreeRow {
     pub path: SharedString,
 }
 
+pub struct SubmoduleRow {
+    pub path: SharedString,
+    pub branch: Option<SharedString>,
+    pub initialized: bool,
+}
+
 pub struct HistoryRow {
     pub id: SharedString,
     pub summary: SharedString,
@@ -183,6 +189,7 @@ pub struct DrawerData {
     pub branch_picker_open: bool,
     pub branches: Option<Vec<BranchRow>>,
     pub worktrees: Option<Vec<WorktreeRow>>,
+    pub submodules: Option<Vec<SubmoduleRow>>,
     pub readme: ReadmeState,
     pub pr: PrState,
     /// The selected file's diff (per-file, capped render — see [`diff_block`]).
@@ -223,6 +230,10 @@ pub struct DrawerData {
     pub reset_hard_armed: bool,
     /// A hard-reset kicked off from this drawer is still running.
     pub reset_hard_busy: bool,
+    /// A submodule-update (all submodules or this submodule) is running.
+    pub submodules_busy: bool,
+    /// Repo-relative path of a single submodule currently being updated.
+    pub submodule_updating: Option<SharedString>,
     /// An "Open PR" flow kicked off from this drawer is still running.
     pub pr_busy: bool,
     /// The PR created from this drawer, for the "View PR" affordance.
@@ -260,15 +271,17 @@ impl DrawerData {
 type Loaded = (
     Vec<git_ops::BranchInfo>,
     Vec<git_ops::WorktreeInfo>,
+    Vec<git_ops::SubmoduleInfo>,
     Option<String>,
 );
 
-/// Read branches + worktrees + the default branch for `id` (all git-heavy —
-/// runs on the background pool). Commit history loads on the History tab.
+/// Read branches + worktrees + submodules + the default branch for `id`
+/// (all git-heavy — runs on the background pool). Commit history loads on the History tab.
 fn read_overview(id: &str) -> Loaded {
     (
         git_ops::branches(id).unwrap_or_default(),
         git_ops::worktrees(id).unwrap_or_default(),
+        git_ops::submodules(id),
         git_ops::default_branch(id),
     )
 }
@@ -281,13 +294,14 @@ fn store_overview(
     repo: &SharedString,
     loaded: Loaded,
 ) {
-    let (branches, worktrees, default_branch) = loaded;
+    let (branches, worktrees, submodules, default_branch) = loaded;
     let _ = this.update(cx, |this, cx| {
         if &this.drawer.repo != repo {
             return;
         }
         this.drawer.branches = Some(branches.into_iter().map(branch_row).collect());
         this.drawer.worktrees = Some(worktrees.into_iter().map(worktree_row).collect());
+        this.drawer.submodules = Some(submodules.into_iter().map(submodule_row).collect());
         this.drawer.default_branch = default_branch.map(Into::into);
         cx.notify();
     });
@@ -1151,6 +1165,14 @@ fn worktree_row(w: git_ops::WorktreeInfo) -> WorktreeRow {
     WorktreeRow {
         name: w.name.into(),
         path: w.path.into(),
+    }
+}
+
+fn submodule_row(s: git_ops::SubmoduleInfo) -> SubmoduleRow {
+    SubmoduleRow {
+        path: s.path.into(),
+        branch: s.branch.map(Into::into),
+        initialized: s.initialized,
     }
 }
 
@@ -2084,6 +2106,9 @@ pub(super) fn overview(
     // Async git data.
     col = col.child(branches_section(data, t, app));
     col = col.child(worktrees_section(data, t, app));
+    if data.submodules.as_ref().is_some_and(|s| !s.is_empty()) {
+        col = col.child(submodules_section(data, t, app));
+    }
     col.child(dispatch_section(data, t, app))
 }
 
@@ -2419,6 +2444,89 @@ fn worktrees_section(
                 )),
         );
     }
+    s
+}
+
+fn submodules_section(
+    data: &DrawerData,
+    t: &Theme,
+    app: &Entity<RepoHarborApp>,
+) -> impl IntoElement {
+    let list = data.submodules.as_deref().unwrap_or(&[]);
+    let mut s = section(t, "Submodules", Some(list.len()));
+    let any_busy = data.submodules_busy || data.submodule_updating.is_some();
+
+    for sub in list {
+        let is_this_busy =
+            data.submodules_busy || data.submodule_updating.as_ref() == Some(&sub.path);
+        let mut row_el = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .py(px(4.))
+            .font_family(MONO)
+            .text_size(px(t.text_data_sm))
+            .child(lucide("box", 13., t.fg2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(rgb(t.fg1))
+                    .child(sub.path.clone()),
+            );
+
+        if let Some(branch) = &sub.branch {
+            row_el = row_el.child(div().text_color(rgb(t.fg3)).child(branch.clone()));
+        }
+        if !sub.initialized {
+            row_el = row_el.child(
+                div()
+                    .text_size(px(t.text_small))
+                    .text_color(rgb(t.dirty))
+                    .child("uninitialized"),
+            );
+        }
+
+        let action = if is_this_busy {
+            disabled_btn("Updating…", t).into_any_element()
+        } else if any_busy {
+            disabled_btn("Update", t).into_any_element()
+        } else {
+            let (app_u, path_u) = (app.clone(), sub.path.clone());
+            pr_btn(
+                SharedString::from(format!("sub-update-{}", sub.path)),
+                "Update",
+                t,
+                move |_win, cx| {
+                    let path = path_u.clone();
+                    app_u.update(cx, |this, cx| this.drawer_update_submodule(path, cx));
+                },
+            )
+            .into_any_element()
+        };
+        s = s.child(row_el.child(action));
+    }
+
+    if list.len() > 1 {
+        let btn = if any_busy {
+            disabled_btn("Updating submodules…", t).into_any_element()
+        } else {
+            let app_all = app.clone();
+            pr_btn(
+                SharedString::from("sub-update-all"),
+                "Update all submodules",
+                t,
+                move |_win, cx| {
+                    app_all.update(cx, |this, cx| this.drawer_update_submodules(cx));
+                },
+            )
+            .into_any_element()
+        };
+        s = s.child(div().flex().flex_row().mt(px(4.)).child(btn));
+    }
+
     s
 }
 
@@ -4137,6 +4245,13 @@ fn action_bar(
     };
 
     let show_push = row.ahead > 0 || data.committed;
+    let declared_subs = data
+        .submodules
+        .as_ref()
+        .map(|v| v.len())
+        .unwrap_or(row.child_count as usize);
+    let is_submodule_child = row.parent_id.is_some() && row.submodule_path.is_some();
+    let show_submodules = declared_subs > 0 || is_submodule_child;
     let show_reset = !row.branch.is_empty();
     let show_pr = github_authed
         && github_slug(row).is_some()
@@ -4237,7 +4352,7 @@ fn action_bar(
         },
     ));
 
-    if show_push || show_reset || show_pr {
+    if show_push || show_submodules || show_reset || show_pr {
         bar = bar.child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(rgb(t.border)));
     }
 
@@ -4258,6 +4373,57 @@ fn action_bar(
                 t,
                 move |_win, cx: &mut gpui::App| {
                     app_p.update(cx, |this, cx| this.drawer_push(cx));
+                },
+            ));
+        }
+    }
+
+    if show_submodules {
+        let busy = data.submodules_busy || data.submodule_updating.is_some();
+        if busy {
+            let label = if declared_subs > 1 {
+                "Updating submodules…"
+            } else {
+                "Updating submodule…"
+            };
+            bar = bar.child(disabled_btn(label, t));
+        } else if declared_subs > 0 {
+            let app_s = app.clone();
+            let label = if declared_subs == 1 {
+                "Update submodule".to_string()
+            } else {
+                format!("Update submodules ({declared_subs})")
+            };
+            bar = bar.child(launch_btn(
+                "drawer-update-submodules",
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(lucide("box", 13., t.fg1))
+                    .child(SharedString::from(label)),
+                false,
+                t,
+                move |_win, cx: &mut gpui::App| {
+                    app_s.update(cx, |this, cx| this.drawer_update_submodules(cx));
+                },
+            ));
+        } else if is_submodule_child {
+            let app_s = app.clone();
+            bar = bar.child(launch_btn(
+                "drawer-update-submodule",
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(lucide("box", 13., t.fg1))
+                    .child(SharedString::from("Update submodule")),
+                false,
+                t,
+                move |_win, cx: &mut gpui::App| {
+                    app_s.update(cx, |this, cx| this.drawer_update_this_submodule(cx));
                 },
             ));
         }

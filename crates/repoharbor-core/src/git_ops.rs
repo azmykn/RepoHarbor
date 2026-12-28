@@ -200,6 +200,14 @@ pub struct WorktreeInfo {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleInfo {
+    pub path: String,
+    pub branch: Option<String>,
+    pub initialized: bool,
+}
+
 /// What kind of pending change a file has (relative to HEAD or the index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2357,6 +2365,54 @@ pub fn commit_all(path: &str, message: &str) -> Result<String, String> {
 /// tracking branch — **not** a bare `git submodule update` (which only checks
 /// out the parent's recorded SHAs).
 ///
+/// List submodules declared in `.gitmodules` for `path`, with their tracking
+/// branch (configured `branch = …` if set, else current checked-out branch)
+/// and whether the nested checkout is initialized.
+pub fn submodules(path: &str) -> Vec<SubmoduleInfo> {
+    let expanded = crate::scan::expand(path);
+    let entries = crate::scan::submodule_entries(&expanded);
+    entries
+        .into_iter()
+        .map(|entry| {
+            let abs = expanded.join(&entry.path);
+            let opened = Repository::open(&abs).ok();
+            let initialized = opened.is_some();
+            let branch = entry.branch.or_else(|| {
+                opened.and_then(|repo| {
+                    let head = repo.head().ok()?;
+                    head.is_branch()
+                        .then(|| head.shorthand().map(String::from))
+                        .flatten()
+                })
+            });
+            SubmoduleInfo {
+                path: entry.path,
+                branch,
+                initialized,
+            }
+        })
+        .collect()
+}
+
+/// Update a single submodule declared in `.gitmodules` under `parent` by its
+/// repo-relative `rel_path` (init if missing, checkout configured/current
+/// branch, fetch + fast-forward pull).
+pub fn submodule_update_one(parent: &str, rel_path: &str) -> Result<String, String> {
+    let expanded = crate::scan::expand(parent);
+    let parent_str = expanded
+        .to_str()
+        .ok_or_else(|| "invalid repository path".to_string())?;
+    if !expanded.join(".gitmodules").is_file() {
+        return Err("no submodules".into());
+    }
+    let entries = crate::scan::submodule_entries(&expanded);
+    let entry = entries
+        .into_iter()
+        .find(|e| e.path == rel_path)
+        .ok_or_else(|| format!("{rel_path}: not declared in .gitmodules"))?;
+    pull_one_submodule(parent_str, &entry.path, entry.branch.as_deref(), None)
+}
+
 /// Per submodule:
 /// 1. `git submodule update --init -- <path>` when the checkout is missing
 /// 2. Branch: `.gitmodules` `branch = …` if set, else the current HEAD branch
@@ -3963,6 +4019,104 @@ mod tests {
             !checkout.join("remote.txt").is_file(),
             "dirty submodule must not be overwritten"
         );
+    }
+
+    #[test]
+    fn submodules_lists_initialized_and_uninitialized_entries() {
+        let (_child_dir, child_path) = init_repo();
+        let branch = head_branch(&child_path);
+
+        let (_parent_dir, parent_path) = init_repo();
+        let allow = run_command(&parent_path, "git config protocol.file.allow always").unwrap();
+        assert!(allow.ok);
+        let add = std::process::Command::new("git")
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-b",
+                &branch,
+                &child_path,
+                "vendor/lib",
+            ])
+            .current_dir(&parent_path)
+            .output()
+            .unwrap();
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+
+        let listed = submodules(&parent_path);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "vendor/lib");
+        assert_eq!(listed[0].branch.as_deref(), Some(branch.as_str()));
+        assert!(listed[0].initialized);
+
+        // Remove checkout directory to simulate an uninitialized submodule.
+        fs::remove_dir_all(std::path::Path::new(&parent_path).join("vendor/lib")).unwrap();
+        let listed_after = submodules(&parent_path);
+        assert_eq!(listed_after.len(), 1);
+        assert!(!listed_after[0].initialized);
+    }
+
+    #[test]
+    fn submodule_update_one_updates_only_target_submodule() {
+        let (_child_a_dir, child_a_path) = init_repo();
+        let branch_a = head_branch(&child_a_path);
+        let (_child_b_dir, child_b_path) = init_repo();
+        let branch_b = head_branch(&child_b_path);
+
+        let (_parent_dir, parent_path) = init_repo();
+        let allow = run_command(&parent_path, "git config protocol.file.allow always").unwrap();
+        assert!(allow.ok);
+        for (url, branch, rel) in [
+            (&child_a_path, &branch_a, "vendor/a"),
+            (&child_b_path, &branch_b, "vendor/b"),
+        ] {
+            let add = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-b",
+                    branch,
+                    url,
+                    rel,
+                ])
+                .current_dir(&parent_path)
+                .output()
+                .unwrap();
+            assert!(
+                add.status.success(),
+                "{}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+        }
+
+        commit_file(&child_a_path, "from_a.txt", "a", "tip a");
+        commit_file(&child_b_path, "from_b.txt", "b", "tip b");
+
+        let msg = submodule_update_one(&parent_path, "vendor/a").unwrap();
+        assert!(msg.starts_with("vendor/a:"), "unexpected msg: {msg}");
+        assert!(
+            std::path::Path::new(&parent_path)
+                .join("vendor/a/from_a.txt")
+                .is_file(),
+            "target submodule should update"
+        );
+        assert!(
+            !std::path::Path::new(&parent_path)
+                .join("vendor/b/from_b.txt")
+                .is_file(),
+            "other submodule should remain untouched"
+        );
+
+        let err = submodule_update_one(&parent_path, "vendor/missing").unwrap_err();
+        assert!(err.contains("not declared in .gitmodules"), "got {err}");
     }
 
     #[test]
